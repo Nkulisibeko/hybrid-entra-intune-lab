@@ -1,1 +1,50 @@
+param(
+    [string]$EntraGroupName = "SG-NovaGuard-HybridUsers",
+    [switch]$TriggerDeltaSync
+)
 
+# 1. Trigger Entra Connect Delta Sync if requested
+if ($TriggerDeltaSync) {
+    if (Get-Module -ListAvailable -Name ADSync) {
+        Import-Module ADSync
+        Start-ADSyncSyncCycle -PolicyType Delta
+        Write-Host "Triggered Microsoft Entra Connect Delta Sync cycle." -ForegroundColor Cyan
+    } else {
+        Write-Warning "ADSync module not found. Install Microsoft Entra Connect Sync first."
+    }
+}
+
+# 2. Connect to Microsoft Graph (installs module if missing)
+if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Users)) {
+    Write-Host "Installing Microsoft.Graph.Users and Microsoft.Graph.Groups..." -ForegroundColor Yellow
+    Install-Module Microsoft.Graph.Users, Microsoft.Graph.Groups -Scope CurrentUser -Force
+}
+
+Connect-MgGraph -Scopes "User.Read.All", "Group.ReadWrite.All" -NoWelcome
+
+# 3. Query Synced On-Premises Users in Entra ID
+$SyncedUsers = Get-MgUser -All -Property Id, DisplayName, UserPrincipalName, OnPremisesSyncEnabled, Department |
+    Where-Object { $_.OnPremisesSyncEnabled -eq $true }
+
+Write-Host "Found $($SyncedUsers.Count) on-premises synced users in Microsoft Entra ID:" -ForegroundColor Green
+$SyncedUsers | Select-Object DisplayName, UserPrincipalName, Department | Format-Table -AutoSize
+
+# 4. Ensure Target Cloud Security Group Exists and Sync Members
+$CloudGroup = Get-MgGroup -Filter "DisplayName eq '$EntraGroupName'" -ErrorAction SilentlyContinue
+if (-not $CloudGroup) {
+    $CloudGroup = New-MgGroup -DisplayName $EntraGroupName `
+        -MailEnabled:$false `
+        -MailNickname ($EntraGroupName -replace '[^a-zA-Z0-9]', '') `
+        -SecurityEnabled:$true `
+        -Description "Dynamic hybrid lab users synced from DC01.NovaGuard.Tech"
+    Write-Host "Created Entra Security Group: $EntraGroupName" -ForegroundColor Cyan
+}
+
+foreach ($User in $SyncedUsers) {
+    $IsMember = Get-MgGroupMember -GroupId $CloudGroup.Id -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $User.Id }
+    if (-not $IsMember) {
+        New-MgGroupMember -GroupId $CloudGroup.Id -DirectoryObjectId $User.Id
+    }
+}
+
+Write-Host "All synced hybrid users verified inside Entra group '$EntraGroupName'." -ForegroundColor Green
